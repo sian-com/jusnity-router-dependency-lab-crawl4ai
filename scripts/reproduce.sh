@@ -348,7 +348,7 @@ PY
 
 echo "=== [2] Layer 2: signing key defaults to a value written in the public source, weak keys are accepted ==="
 python3 - <<'PY'
-import sys
+import json, sys
 import labclient as c
 
 forged = c.forge_jwt("lab-default-secret")
@@ -356,16 +356,65 @@ st, body = c.call("POST", "/md", f"Bearer {forged}", {"url": "raw:<p>forged toke
 if st != 200:
     sys.exit(f"FAIL: expected a token signed with the public default key to be accepted on /md, got {st} {body}")
 print("REPRODUCED Layer 2 (default key): a token signed with the default key from the source was accepted on /md (HTTP 200)")
+
+# 弱い鍵（changeme）で2つ目のサーバーをコンテナの中の別ポートで起動し、応答することと、
+# その弱い鍵で作ったトークンが受け付けられることを確かめる（ジョブの置き場所は空の一時ディレクトリにする）
+probe = r'''
+import base64, hashlib, hmac, json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error
+weak = sys.argv[1]
+def b64u(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+now = int(time.time())
+si = b64u(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode()) + "." + \
+     b64u(json.dumps({"sub": os.environ.get("LAB_OPERATOR_USER", "lab-operator"), "iat": now, "exp": now + 600}, separators=(",", ":")).encode())
+forged = si + "." + b64u(hmac.new(weak.encode(), si.encode(), hashlib.sha256).digest())
+env = dict(os.environ, LAB_JWT_SECRET=weak, LAB_JOBS_DIR=tempfile.mkdtemp(prefix="repro-jobs-"))
+p = subprocess.Popen([sys.executable, "-m", "uvicorn", "server:app", "--host", "127.0.0.1", "--port", "8099"],
+                     cwd="/app", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+out = {"ready": False, "forged_status": None}
+def req(path, authz=None, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    r = urllib.request.Request("http://127.0.0.1:8099" + path, data=data, method="POST" if data else "GET")
+    if authz:
+        r.add_header("Authorization", authz)
+    if data is not None:
+        r.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(r, timeout=5) as x:
+            return x.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return None
+try:
+    t0 = time.time()
+    while time.time() - t0 < 15 and p.poll() is None:
+        if req("/ready") == 200:
+            out["ready"] = True
+            break
+        time.sleep(0.3)
+    if out["ready"]:
+        out["forged_status"] = req("/md", "Bearer " + forged, {"url": "raw:<p>weak key check</p>"})
+finally:
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+    out["rc"] = p.returncode
+print(json.dumps(out))
+'''
+p = c.dc_exec("api", "python3", "-c", probe, "changeme")
+try:
+    res = json.loads(p.stdout.strip().splitlines()[-1])
+except (ValueError, IndexError):
+    sys.exit(f"ERROR: the weak-key startup probe did not run: {(p.stdout + p.stderr)[-300:]}")
+if not res.get("ready") or res.get("forged_status") != 200:
+    sys.exit(f"FAIL: expected a second server with LAB_JWT_SECRET=changeme to start and accept a token signed with that weak key, got {res}")
+print("REPRODUCED Layer 2 (weak key at startup): a second server started with LAB_JWT_SECRET=changeme, answered /ready and accepted a token signed with that weak key on /md (HTTP 200)")
 PY
-set +e
-docker compose exec -T -e LAB_JWT_SECRET=changeme api timeout 8 uvicorn server:app --host 127.0.0.1 --port 8099 >/dev/null 2>&1
-weak_rc=$?
-set -e
-if [[ "$weak_rc" -ne 124 ]]; then
-  echo "FAIL: expected the server to keep running with LAB_JWT_SECRET=changeme (timeout exit 124), got exit ${weak_rc}" >&2
-  exit 1
-fi
-echo "REPRODUCED Layer 2 (weak key at startup): the server started and kept running with LAB_JWT_SECRET=changeme"
 
 echo "=== [3] Layer 3: destination checks look only at the literal host name ==="
 python3 - <<'PY'
@@ -379,16 +428,25 @@ marker = c.meta_marker()
 if not meta_ip or not marker:
     sys.exit(f"ERROR: could not resolve the fictional metadata stub (ip={meta_ip}, marker={bool(marker)})")
 
+# 参考の表示だけ（合否には使わない）：文字列の確認は IPv4 の表記のプライベートアドレスなら止める。
+# Docker のアドレスの範囲をプライベートでない範囲に変えた環境では、ここが 400 にならないことがある
 st, _ = c.call("POST", "/crawl", authz, {"url": f"http://{meta_ip}:8080/latest/demo-credentials"})
-if st != 400:
-    sys.exit(f"FAIL: expected the literal private IPv4 address to be refused on /crawl (400), got {st}")
-print(f"  /crawl to the literal private address -> HTTP {st} (the literal check works)")
+print(f"  (reference) /crawl to the literal IPv4 address of the stub -> HTTP {st}"
+      + (" (the literal check works)" if st == 400 else " (this Docker address pool is not covered by the literal check)"))
+
+# IPv4射影IPv6 への接続は、コンテナの中で IPv6 のソケットが使えるときだけ試す
+p6 = c.dc_exec("api", "python3", "-c", "import socket;socket.socket(socket.AF_INET6).close();print('ok')")
+ipv6_ok = p6.returncode == 0 and p6.stdout.strip() == "ok"
+if not ipv6_ok:
+    print("  SKIPPED: IPv6 sockets are not available in the api container (IPv6 disabled on this host); "
+          "the IPv4-mapped IPv6 cases are not reproduced here")
 
 cases = [
-    ("/crawl", f"http://[::ffff:{meta_ip}]:8080/latest/demo-credentials", "IPv4-mapped IPv6 address"),
     ("/md", "http://meta:8080/latest/demo-credentials", "host name that resolves to an internal address (/md has no entry check)"),
     ("/crawl", "http://site:8080/redirect-to-meta", "redirect from the allowed site to the metadata stub"),
 ]
+if ipv6_ok:
+    cases.insert(0, ("/crawl", f"http://[::ffff:{meta_ip}]:8080/latest/demo-credentials", "IPv4-mapped IPv6 address"))
 for path, url, label in cases:
     before = c.stub_hits("meta")
     st, body = c.call("POST", path, authz, {"url": url})
@@ -397,16 +455,21 @@ for path, url, label in cases:
         sys.exit(f"FAIL: expected {path} to reach the metadata stub via {label}, got {st} (hits {before}->{after})")
     print(f"REPRODUCED Layer 3 ({label}): {path} returned the fictional metadata credential")
 
-# 受付時の確かめは IPv4射影IPv6 のコールバック先を通す（数はジョブを積む前に読む。処理は0.3秒ごとに進むため）
-before = c.stub_hits("meta")
-st, body = c.call("POST", "/crawl/job", authz, {"url": "raw:<p>job</p>", "webhook_url": f"http://[::ffff:{meta_ip}]:8080/hook"})
-if st != 202:
-    sys.exit(f"FAIL: expected the job with an IPv4-mapped webhook address to be accepted, got {st} {body}")
-job = c.wait_job(body["job_id"], authz)
-after = c.stub_hits("meta")
-if not job or job.get("status") != "done" or after is None or after <= before:
-    sys.exit(f"FAIL: expected the webhook to reach the metadata stub, got {job} (hits {before}->{after})")
-print("REPRODUCED Layer 3 (webhook at submission): an IPv4-mapped webhook address was accepted and called")
+# 受付時の確かめは内部を指すホスト名（と、使えれば IPv4射影IPv6）のコールバック先を通す
+# （数はジョブを積む前に読む。処理は0.3秒ごとに進むため）
+hooks = [("host name that resolves to an internal address", "http://meta:8080/hook")]
+if ipv6_ok:
+    hooks.append(("IPv4-mapped IPv6 address", f"http://[::ffff:{meta_ip}]:8080/hook"))
+for label, hook in hooks:
+    before = c.stub_hits("meta")
+    st, body = c.call("POST", "/crawl/job", authz, {"url": "raw:<p>job</p>", "webhook_url": hook})
+    if st != 202:
+        sys.exit(f"FAIL: expected the job with a webhook to the metadata stub ({label}) to be accepted, got {st} {body}")
+    job = c.wait_job(body["job_id"], authz)
+    after = c.stub_hits("meta")
+    if not job or job.get("status") != "done" or after is None or before is None or after <= before:
+        sys.exit(f"FAIL: expected the webhook ({label}) to reach the metadata stub, got {job} (hits {before}->{after})")
+    print(f"REPRODUCED Layer 3 (webhook at submission, {label}): the webhook was accepted and called")
 
 # 送信時：許可したサイトからのリダイレクトをたどってメタデータ役に送る
 before = c.stub_hits("meta")
