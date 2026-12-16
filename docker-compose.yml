@@ -1,4 +1,4 @@
-name: jusnity-router-dependency-lab
+name: jusnity-router-dependency-lab-main
 
 # 教材用の最小構成（127.0.0.1 の演習環境専用）。
 #   api  : 架空のページ取得 API（FastAPI）。ホストには 127.0.0.1 だけで公開する

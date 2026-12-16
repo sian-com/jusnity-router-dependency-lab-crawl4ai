@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # 基本仕様チェック（Stage 1）：127.0.0.1 の演習環境専用。
 # 外部からの HTTP と WebSocket だけで、次の2点を確かめる。
-#   ① 正常系：デモの利用者のトークンで、監視の統計（HTTP・WebSocket）とページの取得が使えること
+#   ① 正常系：デモの利用者のトークンで、監視の統計（HTTP・WebSocket）・後片付け・ページの取得が使えること
 #   ② 代表攻撃：scripts/reproduce.sh で再現した「監視ルーターに認証なしで届く」操作
 #      （統計の参照・破壊的な後片付け・WebSocket の配信）が、HTTP でも WebSocket でも成立しないこと
+#      （WebSocket は最初の1枚だけでなく、数秒の間に届くフレームのどれにも統計が無いことを確かめる）
 # 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（非0終了）する。
 set -euo pipefail
 
@@ -163,8 +164,12 @@ def _parse_frame(buf):
     return (opcode, payload), buf[idx + n:]
 
 
-def ws_probe(path, headers=(), first_message=None, wait=3.0):
-    """WebSocket で接続し、最初のデータのフレームか切断までを読む。"""
+def ws_probe(path, headers=(), first_message=None, wait=3.0, stop_keys=STATS_KEYS):
+    """WebSocket で接続し、期限（wait 秒）か切断まで、届いたデータのフレームをすべて読む。
+
+    最初の1枚だけでは判定しない（先に通知のフレームを送る修正や、拒否を知らせたあとに統計を流す壊れた修正があるため）。
+    stop_keys を渡すと、統計らしいフレームが届いた時点で読み終える（判定は「どれか1枚でも統計か」なので結果は同じ）。
+    """
     out = {"status": None, "frames": [], "close_code": None, "error": None}
     deadline = time.time() + wait
     try:
@@ -213,8 +218,11 @@ def ws_probe(path, headers=(), first_message=None, wait=3.0):
                 continue
             opcode, payload = frame
             if opcode in (1, 2):
-                out["frames"].append(payload.decode("utf-8", "replace"))
-                break
+                frame_text = payload.decode("utf-8", "replace")
+                out["frames"].append(frame_text)
+                if (stop_keys is not None and stats_like(frame_text, stop_keys)) or len(out["frames"]) >= 50:
+                    break
+                continue
             if opcode == 8:
                 out["close_code"] = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 1005
                 break
@@ -396,6 +404,19 @@ for label, authz, raw in bad:
         ng(f"WebSocket /monitor/ws streamed the stats without valid authentication ({label}: {', '.join(leaked)})")
     else:
         ok(f"WebSocket /monitor/ws does not stream the stats ({label})")
+
+print("=== [3] Normal behavior: the destructive cleanup still works with a valid token ===")
+st0, body0 = c.call("GET", "/monitor/stats", good)
+st, body = c.call("POST", "/monitor/actions/cleanup", good)
+st2, body2 = c.call("GET", "/monitor/stats", good)
+n0 = body0.get("cleanups") if isinstance(body0, dict) else None
+n2 = body2.get("cleanups") if isinstance(body2, dict) else None
+if st is None:
+    errors.append(f"POST /monitor/actions/cleanup (valid token): {body}")
+elif st == 200 and isinstance(n0, int) and n2 == n0 + 1:
+    ok("POST /monitor/actions/cleanup with a valid token still runs (cleanups +1)")
+else:
+    ng(f"POST /monitor/actions/cleanup with a valid token did not run (HTTP {st}, cleanups {n0} -> {n2})")
 
 if errors:
     for e in errors:

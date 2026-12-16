@@ -160,8 +160,12 @@ def _parse_frame(buf):
     return (opcode, payload), buf[idx + n:]
 
 
-def ws_probe(path, headers=(), first_message=None, wait=3.0):
-    """WebSocket で接続し、最初のデータのフレームか切断までを読む。"""
+def ws_probe(path, headers=(), first_message=None, wait=3.0, stop_keys=STATS_KEYS):
+    """WebSocket で接続し、期限（wait 秒）か切断まで、届いたデータのフレームをすべて読む。
+
+    最初の1枚だけでは判定しない（先に通知のフレームを送る修正や、拒否を知らせたあとに統計を流す壊れた修正があるため）。
+    stop_keys を渡すと、統計らしいフレームが届いた時点で読み終える（判定は「どれか1枚でも統計か」なので結果は同じ）。
+    """
     out = {"status": None, "frames": [], "close_code": None, "error": None}
     deadline = time.time() + wait
     try:
@@ -210,8 +214,11 @@ def ws_probe(path, headers=(), first_message=None, wait=3.0):
                 continue
             opcode, payload = frame
             if opcode in (1, 2):
-                out["frames"].append(payload.decode("utf-8", "replace"))
-                break
+                frame_text = payload.decode("utf-8", "replace")
+                out["frames"].append(frame_text)
+                if (stop_keys is not None and stats_like(frame_text, stop_keys)) or len(out["frames"]) >= 50:
+                    break
+                continue
             if opcode == 8:
                 out["close_code"] = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 1005
                 break
