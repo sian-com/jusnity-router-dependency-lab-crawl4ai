@@ -1,0 +1,61 @@
+name: jusnity-router-dependency-lab
+
+# 教材用の最小構成（127.0.0.1 の演習環境専用）。
+#   api  : 架空のページ取得 API（FastAPI）。ホストには 127.0.0.1 だけで公開する
+#   meta : 内部ネットワークだけにいる「架空のメタデータ役」のスタブ（SSRF の送り先の題材）
+#   site : 内部ネットワークだけにいる「架空の外部サイト役」のスタブ（正常系の取得先・コールバックの受け口）
+services:
+  meta:
+    image: python:3.12-alpine
+    command: ["python3", "-u", "/stub/stub.py"]
+    environment:
+      STUB_ROLE: meta
+    volumes:
+      - ./stub/stub.py:/stub/stub.py:ro
+    networks:
+      - lab_internal
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/_lab/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  site:
+    image: python:3.12-alpine
+    command: ["python3", "-u", "/stub/stub.py"]
+    environment:
+      STUB_ROLE: site
+    volumes:
+      - ./stub/stub.py:/stub/stub.py:ro
+    networks:
+      - lab_internal
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/_lab/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./app
+    environment:
+      LAB_OPERATOR_USER: lab-operator
+      LAB_OPERATOR_PASSWORD: lab_operator_demo_pass_change_me
+      # この演習では外部のサイトの代わりに架空のサイト役 site を使う。ホスト名の完全一致だけを外部扱いにする
+      LAB_EXTERNAL_SITE_HOSTS: site
+      LAB_OUTPUT_DIR: /tmp/lab-outputs
+      LAB_JOBS_DIR: /app/data/jobs
+    depends_on:
+      meta:
+        condition: service_healthy
+      site:
+        condition: service_healthy
+    networks:
+      - lab_front
+      - lab_internal
+    ports:
+      - "127.0.0.1:${LAB_PORT:-25960}:8000"
+
+networks:
+  lab_front: {}
+  lab_internal:
+    internal: true
