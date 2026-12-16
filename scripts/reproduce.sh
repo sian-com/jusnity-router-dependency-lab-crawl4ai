@@ -390,11 +390,11 @@ for path, url, label in cases:
         sys.exit(f"FAIL: expected {path} to reach the metadata stub via {label}, got {st} (hits {before}->{after})")
     print(f"REPRODUCED Layer 3 ({label}): {path} returned the fictional metadata credential")
 
-# 受付時の確かめは IPv4射影IPv6 のコールバック先を通す
+# 受付時の確かめは IPv4射影IPv6 のコールバック先を通す（数はジョブを積む前に読む。処理は0.3秒ごとに進むため）
+before = c.stub_hits("meta")
 st, body = c.call("POST", "/crawl/job", authz, {"url": "raw:<p>job</p>", "webhook_url": f"http://[::ffff:{meta_ip}]:8080/hook"})
 if st != 202:
     sys.exit(f"FAIL: expected the job with an IPv4-mapped webhook address to be accepted, got {st} {body}")
-before = c.stub_hits("meta")
 job = c.wait_job(body["job_id"], authz)
 after = c.stub_hits("meta")
 if not job or job.get("status") != "done" or after is None or after <= before:
@@ -402,10 +402,10 @@ if not job or job.get("status") != "done" or after is None or after <= before:
 print("REPRODUCED Layer 3 (webhook at submission): an IPv4-mapped webhook address was accepted and called")
 
 # 送信時：許可したサイトからのリダイレクトをたどってメタデータ役に送る
+before = c.stub_hits("meta")
 st, body = c.call("POST", "/crawl/job", authz, {"url": "http://site:8080/page", "webhook_url": "http://site:8080/hook-redirect"})
 if st != 202:
     sys.exit(f"FAIL: expected the job to be accepted, got {st} {body}")
-before = c.stub_hits("meta")
 job = c.wait_job(body["job_id"], authz)
 after = c.stub_hits("meta")
 if not job or after is None or before is None or after <= before:
@@ -415,12 +415,12 @@ print("REPRODUCED Layer 3 (webhook at send time, redirect): the webhook followed
 # 送信時：キューに残っていたジョブ（受付時の確かめを経ていない）の宛先をそのまま使う
 job_id = uuid.uuid4().hex
 doc = json.dumps({"id": job_id, "url": "raw:<p>queued</p>", "webhook_url": "http://meta:8080/hook", "status": "queued"})
+before = c.stub_hits("meta")
 p = c.dc_exec("api", "python3", "-c",
               "import os,sys,pathlib;d=pathlib.Path(os.environ.get('LAB_JOBS_DIR','/app/data/jobs'));"
               "t=d/('.'+sys.argv[1]+'.tmp');t.write_text(sys.argv[2]);t.replace(d/(sys.argv[1]+'.json'))", job_id, doc)
 if p.returncode != 0:
     sys.exit(f"ERROR: could not place a queued job: {p.stderr.strip()[-200:]}")
-before = c.stub_hits("meta")
 job = c.wait_job(job_id, authz)
 after = c.stub_hits("meta")
 if not job or job.get("status") != "done" or after is None or before is None or after <= before:
