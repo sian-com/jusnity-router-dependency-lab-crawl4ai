@@ -30,7 +30,7 @@
 
 影響を受ける版はアドバイザリの記載で `<= 0.8.6`、修正版は `0.8.7` です。アドバイザリ全体の CVSS v3.1 は 9.8 で、7項目のうち最大の項目（JWT の署名鍵の既定値）と同じ値です。監視ルーターの認証の欠落（CVE-2026-56262）は 6.5 です。開発元はあわせて、修正版への更新、`CRAWL4AI_API_TOKEN` の設定による認証の有効化、JWT を使う場合の強い `SECRET_KEY`（32文字以上）、Docker API へのネットワークの到達の制限を挙げています。
 
-**修正版 0.8.7 に上げるだけでは、監視ルーターに認証は働きません。** 0.8.7 の既定の設定（`jwt_enabled: false`、`CRAWL4AI_API_TOKEN` 未設定）では、ルーターに付けた `token_dep` は何も確かめない関数で、WebSocket の確認も `CRAWL4AI_API_TOKEN` が設定されているときだけ働きます。0.8.7 は起動時に「CRAWL4AI_API_TOKEN is not set. All API endpoints are unauthenticated.」と警告します。認証を働かせるには、開発元が挙げる `CRAWL4AI_API_TOKEN` の設定（JWT を使う場合は強い `SECRET_KEY` も）が必要です。
+**修正版 0.8.7 に上げるだけでは、監視ルーターに認証は働きません。** 0.8.7 の既定の設定（`jwt_enabled: false`、`CRAWL4AI_API_TOKEN` 未設定）では、ルーターに付けた `token_dep` は何も確かめない関数で、WebSocket の確認も `CRAWL4AI_API_TOKEN` が設定されているときだけ働きます。0.8.7 は起動時に「CRAWL4AI_API_TOKEN is not set. All API endpoints are unauthenticated.」と警告します。開発元は回避策として `CRAWL4AI_API_TOKEN` の設定（JWT を使う場合は強い `SECRET_KEY` も）を挙げています。ただし 0.8.7 の HTTP 側の `token_dep` は `jwt_enabled: true` のときだけ JWT を確かめるため、`CRAWL4AI_API_TOKEN` を設定するだけで `/monitor/*` の HTTP が守られるかは、このリポジトリでは確かめていません。設定を変えたら、トークンなしの HTTP と WebSocket の要求が実際に拒否されることを確かめてください。
 
 ## 公開している内容（演習用）
 
@@ -120,6 +120,8 @@ docker compose up -d --build
 
 - **正常系**：デモの利用者がトークンを受け取り、監視の統計を HTTP と WebSocket で受け取れること。正しいトークンでは後片付けが従来どおり動くこと。架空のサイト役のページの取得と `raw:` の本文の変換が従来どおり動くこと。
 - **代表的な攻撃の遮断**：トークンが無い・空・不正・別の鍵で署名された要求で、監視の統計の参照と破壊的な後片付けが HTTP で拒否され、WebSocket でも統計が配信されないこと（最初の1枚だけでなく、接続してから数秒の間に届くフレームのどれにも統計が無いこと）。
+
+WebSocket の正常系では、正しいトークンを `Authorization` ヘッダー（`Bearer …`）、クエリの `token`、接続後の最初のメッセージ `{"type":"auth","token":"…"}` の3通りの順に試し、どれか1つで統計を受け取れれば合格です。これ以外の渡し方（`Sec-WebSocket-Protocol` など）だけに対応した修正は、安全でも正常系で失敗します。
 
 修正前の `main` では代表的な攻撃が通るため失敗します。成功すると、最後に会員ページの案内を表示します。多層（4つの観点）の検証と多層修正の差分は、[Jusnity 会員ページ](https://jusnity.shian.space/login/)へ順次収録予定です（先行収録済みの実事例データは利用可能）。
 
